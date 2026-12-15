@@ -1,0 +1,57 @@
+name: Infrastructure pipeline
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths: ["*.tf", ".terraform.lock.hcl"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # lets a job ask AWS for temporary credentials
+
+jobs:
+  # Pull requests: check the code and show what would change. Read-only AWS role.
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: terraform init -input=false
+      - run: terraform validate
+      - name: Preview the changes
+        shell: bash
+        run: |
+          set -o pipefail
+          # The read-only role cannot write a lock file, so locking is off here.
+          terraform plan -input=false -no-color -lock=false | tee plan.txt
+          { echo "### Terraform preview"; echo '```'; cat plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # After merging: waits for approval, then changes AWS.
+  apply:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: test
+    concurrency: terraform-test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - run: terraform init -input=false
+      - run: terraform apply -input=false -no-color -auto-approve
